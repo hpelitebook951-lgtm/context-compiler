@@ -63,6 +63,89 @@ class PythonAstSlicer:
 
         return payloads
 
+    def slice_target_file(
+        self,
+        repo_root: str | Path,
+        target_file: str,
+        symbol_name: Optional[str] = None,
+    ) -> list[AstSlicePayload]:
+        """Slices a specific file (or function/method) directly without requiring a git diff."""
+        root = Path(repo_root).resolve()
+        target_path = Path(target_file)
+        if target_path.is_absolute():
+            try:
+                normalized_rel = target_path.resolve().relative_to(root).as_posix()
+            except ValueError:
+                return []
+        else:
+            normalized_rel = target_path.as_posix()
+
+        full_path = root / normalized_rel
+        if not full_path.is_file():
+            return []
+
+        source_code = full_path.read_text(encoding="utf-8", errors="replace")
+        source_bytes = source_code.encode("utf-8")
+        tree = self.parser.parse(source_bytes)
+
+        # Collect function/method spans so each scope becomes an individual FocalNode
+        scope_spans: list[tuple[int, int]] = []
+
+        def _collect_scopes(node: Node) -> None:
+            is_fn_scope = node.type == "function_definition" or (
+                node.type == "decorated_definition"
+                and any(c.type == "function_definition" for c in node.children)
+            )
+            if is_fn_scope:
+                s_line = node.start_point[0] + 1
+                e_line = node.end_point[0] + 1
+                scope_spans.append((s_line, e_line))
+                return
+            for child in node.children:
+                _collect_scopes(child)
+
+        _collect_scopes(tree.root_node)
+
+        if scope_spans:
+            synthetic_diff = "\n".join(
+                f"@@ -{s},{max(e - s + 1, 1)} +{s},{max(e - s + 1, 1)} @@"
+                for s, e in scope_spans
+            ) + "\n"
+        else:
+            line_count = len(source_code.splitlines()) or 1
+            synthetic_diff = f"@@ -1,{line_count} +1,{line_count} @@\n"
+
+        indexer = RepoIndexer().index_repository(root)
+        payload = self.slice_file(
+            file_path=normalized_rel,
+            source_code=source_code,
+            unified_diff=synthetic_diff,
+            indexer=indexer,
+        )
+
+        if symbol_name:
+            matched = [
+                n for n in payload.focal_nodes
+                if symbol_name in n.qualified_name
+            ]
+            if not matched:
+                return []
+            if len(matched) < len(payload.focal_nodes):
+                # Re-slice only matched spans so invariants & 1-hop callees stay scoped
+                filtered_diff = "\n".join(
+                    f"@@ -{n.start_line},{max(n.end_line - n.start_line + 1, 1)} "
+                    f"+{n.start_line},{max(n.end_line - n.start_line + 1, 1)} @@"
+                    for n in matched
+                ) + "\n"
+                payload = self.slice_file(
+                    file_path=normalized_rel,
+                    source_code=source_code,
+                    unified_diff=filtered_diff,
+                    indexer=indexer,
+                )
+
+        return [payload] if not payload.is_empty() else []
+
     def slice_file(
         self,
         file_path: str,
@@ -240,6 +323,9 @@ class PythonAstSlicer:
 
     @staticmethod
     def _run_git_diff(repo_root: Path, base_ref: str) -> str:
+        # Walk up to check if inside a Git repository before invoking git diff
+        if not any((parent / ".git").exists() for parent in (repo_root, *repo_root.parents)):
+            return ""
         proc = subprocess.run(
             ["git", "diff", "-U3", base_ref],
             cwd=repo_root,
@@ -249,10 +335,7 @@ class PythonAstSlicer:
             errors="replace",
             check=False,
         )
-        if proc.returncode != 0:
-            err = proc.stderr.strip() or f"git diff failed with exit code {proc.returncode}"
-            raise RuntimeError(err)
-        return proc.stdout
+        return proc.stdout if proc.returncode == 0 else ""
 
     @staticmethod
     def _split_multi_file_diff(unified_diff: str) -> dict[str, str]:
@@ -309,31 +392,34 @@ class PythonAstSlicer:
         """
         hunk_header = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
         lines = unified_diff.splitlines()
-        hunks: list[tuple[int, str]] = []
+        hunks: list[tuple[int, int, str]] = []
         cur_start: Optional[int] = None
+        cur_count: int = 1
         cur_lines: list[str] = []
 
         for line in lines:
             match = hunk_header.match(line)
             if match:
                 if cur_start is not None:
-                    hunks.append((cur_start, "\n".join(cur_lines)))
+                    hunks.append((cur_start, cur_count, "\n".join(cur_lines)))
                 cur_start = int(match.group(1))
+                cur_count = int(match.group(2)) if match.group(2) is not None else 1
                 cur_lines = [line]
             elif cur_start is not None:
                 cur_lines.append(line)
 
         if cur_start is not None:
-            hunks.append((cur_start, "\n".join(cur_lines)))
+            hunks.append((cur_start, cur_count, "\n".join(cur_lines)))
 
         results: list[tuple[int, int, str]] = []
-        for new_start, hunk_text in hunks:
+        for new_start, new_count, hunk_text in hunks:
+            body_lines = hunk_text.splitlines()[1:]
             cur_line = max(new_start, 1)
             changed_blocks: list[tuple[int, int]] = []
             block_start: Optional[int] = None
             block_end: Optional[int] = None
 
-            for raw_line in hunk_text.splitlines()[1:]:
+            for raw_line in body_lines:
                 if raw_line.startswith("+"):
                     if block_start is None:
                         block_start = cur_line
@@ -357,7 +443,13 @@ class PythonAstSlicer:
                 changed_blocks.append((block_start, block_end))
 
             if not changed_blocks:
-                results.append((max(new_start, 1), max(new_start, 1), hunk_text))
+                if not body_lines:
+                    # Header-only synthetic hunk (e.g. slice_target_file) spans full count
+                    s_line = max(new_start, 1)
+                    e_line = s_line + max(new_count - 1, 0)
+                    results.append((s_line, e_line, hunk_text))
+                else:
+                    results.append((max(new_start, 1), max(new_start, 1), hunk_text))
             else:
                 for b_start, b_end in changed_blocks:
                     results.append((b_start, b_end, hunk_text))

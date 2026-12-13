@@ -114,6 +114,57 @@ class TestPythonAstSlicer(unittest.TestCase):
         res_a = idx.resolve("run", receiver_hint="Svc", prefer_file="a.py")
         self.assertEqual([r.file_path for r in res_a], ["a.py"])
 
+    def test_slice_target_file_and_non_git_directory(self):
+        import tempfile
+
+        from context_compiler.pipeline import ContextCompiler
+        from context_compiler.slicer.engine import PythonAstSlicer
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "helpers.py").write_text(
+                "def tax_rate() -> float:\n    return 0.1\n\ndef unused_fn() -> int:\n    return 0\n",
+                encoding="utf-8",
+            )
+            (root / "billing.py").write_text(
+                "from helpers import tax_rate, unused_fn\n\n"
+                "def compute_total(price: float) -> float:\n"
+                "    return price * (1 + tax_rate())\n\n"
+                "def other_fn() -> int:\n"
+                "    return unused_fn()\n",
+                encoding="utf-8",
+            )
+
+            slicer = PythonAstSlicer()
+            self.assertEqual(slicer._run_git_diff(root, "HEAD"), "")
+
+            all_payloads = slicer.slice_target_file(root, "billing.py")
+            self.assertEqual(len(all_payloads), 1)
+            self.assertEqual(
+                [n.qualified_name for n in all_payloads[0].focal_nodes],
+                ["compute_total", "other_fn"],
+            )
+
+            filtered = slicer.slice_target_file(root, "billing.py", symbol_name="compute_total")
+            self.assertEqual(len(filtered), 1)
+            self.assertEqual(
+                [n.qualified_name for n in filtered[0].focal_nodes],
+                ["compute_total"],
+            )
+            callee_names = [c.bare_name for c in filtered[0].one_hop_callees]
+            self.assertEqual(callee_names, ["tax_rate"])
+
+            compiler = ContextCompiler()
+            packed = compiler.compile_repo_diff(
+                repo_root=root,
+                target_file="billing.py",
+                symbol_name="compute_total",
+                with_gatekeeper=False,
+                with_trace=False,
+            )
+            self.assertIn("compute_total", packed.rendered_prompt)
+            self.assertNotIn("other_fn", packed.rendered_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

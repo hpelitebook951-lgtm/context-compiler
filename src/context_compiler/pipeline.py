@@ -34,6 +34,8 @@ class ContextCompiler:
         budget_limit: int = 2500,
         unified_diff: Optional[str] = None,
         base_ref: str = "HEAD",
+        target_file: Optional[str] = None,
+        symbol_name: Optional[str] = None,
         with_gatekeeper: bool = True,
         with_trace: bool = True,
         test_paths: Optional[list[str]] = None,
@@ -42,12 +44,20 @@ class ContextCompiler:
     ) -> PackedReviewPayload:
         root = Path(repo_root).resolve()
 
-        # Stage 2: AST Slicing
-        ast_payloads = self.slicer.slice_repository_diff(
-            repo_root=root,
-            unified_diff=unified_diff,
-            base_ref=base_ref,
-        )
+        # Stage 2: AST Slicing (either direct file target or git diff)
+        if target_file:
+            ast_payloads = self.slicer.slice_target_file(
+                repo_root=root,
+                target_file=target_file,
+                symbol_name=symbol_name,
+            )
+        else:
+            ast_payloads = self.slicer.slice_repository_diff(
+                repo_root=root,
+                unified_diff=unified_diff,
+                base_ref=base_ref,
+            )
+
         modified_files = [p.file_path for p in ast_payloads]
         units: list[ContextUnit] = self.packer.build_units_from_ast(ast_payloads)
 
